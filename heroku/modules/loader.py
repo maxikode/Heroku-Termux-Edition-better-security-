@@ -41,6 +41,7 @@ from herokutl.tl.functions.channels import JoinChannelRequest
 from herokutl.tl.types import Channel, InputMediaWebPage
 
 from .. import loader, main, utils
+from security.plugin_audit import audit_source
 from .._internal import fetch_text, private_write
 from .._local_storage import RemoteStorage
 from ..inline.types import InlineCall
@@ -832,6 +833,44 @@ class LoaderMod(loader.Module):
         _loaded_modules: list | None = None,
     ) -> bool:
         module_label = name or origin
+
+        # Static preflight runs before dependency installation and module loading.
+        try:
+            audit = audit_source(doc, f"{module_label}.py")
+        except Exception:
+            logger.exception("Static pre-install audit failed for %s", module_label)
+            if message is not None:
+                await utils.answer(message, "⛔ Проверка безопасности не выполнена. Модуль не установлен.")
+            return False
+
+        if audit.status == "BLOCKED":
+            details = "\n".join(
+                f"• {item.severity} · строка {item.line}: "
+                f"{utils.escape_html(item.message)}"
+                for item in audit.findings[:10]
+            )
+            if message is not None:
+                await utils.answer(
+                    message,
+                    "⛔ <b>Установка заблокирована проверкой безопасности.</b>\n"
+                    f"<b>Модуль:</b> {utils.escape_html(str(module_label))}\n"
+                    f"<b>SHA-256:</b> <code>{audit.sha256}</code>\n"
+                    f"{details}\nКод и зависимости не запускались/не устанавливались.",
+                )
+            logger.warning("Blocked external module %s by static audit", module_label)
+            return False
+
+        if audit.status == "REVIEW" and message is not None:
+            details = "\n".join(
+                f"• {item.severity} · строка {item.line}: "
+                f"{utils.escape_html(item.message)}"
+                for item in audit.findings[:8]
+            )
+            await utils.answer(
+                message,
+                "⚠️ <b>Найдены признаки для ручной проверки.</b>\n"
+                f"{details}\nЗагрузка продолжится, но это не подтверждает безопасность.",
+            )
 
         if any(
             line.replace(" ", "") == "#scope:ffmpeg" for line in doc.splitlines()
