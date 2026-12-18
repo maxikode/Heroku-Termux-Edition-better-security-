@@ -19,6 +19,8 @@ import difflib
 import functools
 import hashlib
 import importlib
+import ipaddress
+import socket
 import inspect
 import io
 import logging
@@ -228,6 +230,128 @@ class LoaderMod(loader.Module):
             self.strings["verify_required"].format(self.inline.bot_username),
         )
         return True
+
+    @loader.command()
+    async def testmod(self, message: Message):
+        """<url> | Check a remote Python module for suspicious code without installing it."""
+        args = utils.get_args_raw(message).strip()
+        if not args:
+            await utils.answer(
+                message,
+                "Укажи прямую HTTPS-ссылку на .py файл.\n"
+                "Пример: <code>.testmod https://example.com/module.py</code>",
+            )
+            return
+
+        try:
+            parsed = urlparse(args)
+            if (
+                parsed.scheme != "https"
+                or not parsed.hostname
+                or parsed.username
+                or parsed.password
+                or parsed.port not in (None, 443)
+            ):
+                raise ValueError("Разрешены только публичные HTTPS-ссылки на стандартном порту.")
+
+            # Reject local/private destinations before making a request.
+            addresses = await utils.run_sync(
+                socket.getaddrinfo, parsed.hostname, 443, 0, socket.SOCK_STREAM
+            )
+            if not addresses:
+                raise ValueError("Не удалось определить адрес сервера.")
+            for address in addresses:
+                ip = ipaddress.ip_address(address[4][0])
+                if (
+                    ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_reserved or ip.is_multicast or ip.is_unspecified
+                ):
+                    raise ValueError("Ссылка ведёт на локальный или непубличный адрес.")
+
+            status_message = await utils.answer(
+                message,
+                "🔎 Получаю исходный текст для статического анализа…\n"
+                "Модуль не будет установлен, сохранён или запущен.",
+            )
+
+            def fetch_module_source():
+                response = requests.get(
+                    args,
+                    timeout=(8, 15),
+                    allow_redirects=False,
+                    stream=True,
+                    headers={"User-Agent": "Heroku-Module-Static-Audit/1.0"},
+                )
+                try:
+                    if response.is_redirect:
+                        raise ValueError(
+                            "Сервер перенаправляет запрос. Укажи конечную HTTPS-ссылку напрямую."
+                        )
+                    response.raise_for_status()
+                    content_type = response.headers.get("Content-Type", "").lower()
+                    if "text/html" in content_type:
+                        raise ValueError("Ссылка вернула HTML-страницу, а не Python-файл.")
+                    declared_size = response.headers.get("Content-Length")
+                    if declared_size and int(declared_size) > 1_000_000:
+                        raise ValueError("Файл больше допустимого лимита 1 МБ.")
+                    chunks = []
+                    total = 0
+                    for chunk in response.iter_content(chunk_size=16_384):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > 1_000_000:
+                            raise ValueError("Файл больше допустимого лимита 1 МБ.")
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+                    return raw.decode("utf-8-sig")
+                finally:
+                    response.close()
+
+            source = await utils.run_sync(fetch_module_source)
+            report = audit_source(source, parsed.path.rsplit("/", 1)[-1] or "remote_module.py")
+
+            severity_icon = {"HIGH": "🔴", "MEDIUM": "🟠", "LOW": "🟡"}
+            findings = report.findings[:12]
+            details = "\n".join(
+                f"{severity_icon.get(item.severity, '⚪')} <b>{item.severity}</b> · "
+                f"строка {item.line}: {utils.escape_html(item.message)}"
+                for item in findings
+            ) or "✅ Статический анализ не обнаружил известных подозрительных признаков."
+
+            status_labels = {
+                "BLOCKED": "⛔ ВЫСОКИЙ РИСК — найдены критичные признаки",
+                "REVIEW": "⚠️ НУЖНА РУЧНАЯ ПРОВЕРКА",
+                "NO_STATIC_FLAGS": "✅ ПОДОЗРИТЕЛЬНЫХ ПРИЗНАКОВ НЕ НАЙДЕНО",
+            }
+            result = (
+                f"<b>Результат проверки модуля</b>\n"
+                f"<b>Файл:</b> <code>{utils.escape_html(report.filename)}</code>\n"
+                f"<b>Статус:</b> {status_labels.get(report.status, report.status)}\n"
+                f"<b>SHA-256:</b> <code>{report.sha256}</code>\n\n"
+                f"{details}\n\n"
+                f"<i>Проверка статическая: она не запускает код и не гарантирует "
+                f"отсутствие вирусов или скрытого вредоносного поведения. "
+                f"Исходник был прочитан только в память и не установлен.</i>"
+            )
+            if len(report.findings) > len(findings):
+                result += f"\nЕщё находок: {len(report.findings) - len(findings)}."
+            await utils.answer(status_message, result)
+        except (ValueError, UnicodeError) as exc:
+            await utils.answer(message, f"❌ Проверка не выполнена: {utils.escape_html(str(exc))}")
+        except requests.RequestException as exc:
+            logger.warning("Remote module scan request failed", exc_info=True)
+            await utils.answer(
+                message,
+                "❌ Не удалось получить исходник по ссылке. "
+                "Проверь URL, доступность сайта и попробуй позже.",
+            )
+        except Exception:
+            logger.exception("Remote module static audit failed")
+            await utils.answer(
+                message,
+                "❌ Во время проверки произошла ошибка. Модуль не устанавливался и не запускался.",
+            )
 
     @loader.command(alias="dlm")
     async def dlmod(self, message: Message, force_pm: bool = False):
