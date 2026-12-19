@@ -129,39 +129,20 @@ class RemoteStorage:
         :param url: URL to parse.
         :return: Tuple of (url, repo, module_name).
         """
-        from urllib.parse import urlsplit
+        domain_name = url.split("/")[2]
 
-        parsed = urlsplit(url)
-        parts = [part for part in parsed.path.split("/") if part]
-
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError("Invalid module URL")
-
-        if parsed.netloc.lower() == "raw.githubusercontent.com":
-            if len(parts) < 4:
-                raise ValueError(
-                    "Invalid GitHub Raw URL. Expected "
-                    "https://raw.githubusercontent.com/owner/repo/branch/path/file.py"
-                )
-            owner, repository, branch, *file_parts = parts
-            module_name = file_parts[-1].rsplit(".", maxsplit=1)[0]
-            repo = f"git+{owner}/{repository}:{branch}"
-        elif parsed.netloc.lower() == "github.com":
-            if len(parts) < 5 or parts[2] not in ("blob", "raw"):
-                raise ValueError(
-                    "A GitHub repository link is not a direct module link. "
-                    "Use the file URL: https://github.com/owner/repo/blob/branch/path/module.py"
-                )
-            owner, repository, _, branch, *file_parts = parts
-            if not file_parts or not file_parts[-1].endswith(".py"):
-                raise ValueError("The GitHub URL must point to a Python (.py) module file")
-            module_name = file_parts[-1].rsplit(".", maxsplit=1)[0]
-            repo = f"git+{owner}/{repository}:{branch}"
-        else:
-            if not parts:
-                raise ValueError("The module URL must point to a file")
-            module_name = parts[-1].rsplit(".", maxsplit=1)[0]
-            repo = url.rsplit("/", maxsplit=1)[0].strip("/")
+        match domain_name:
+            case "raw.githubusercontent.com":
+                owner, repo, branch = url.split("/")[3:6]
+                module_name = url.split("/")[-1].split(".")[0]
+                repo = f"git+{owner}/{repo}:{branch}"
+            case "github.com":
+                owner, repo, _, branch = url.split("/")[3:7]
+                module_name = url.split("/")[-1].split(".")[0]
+                repo = f"git+{owner}/{repo}:{branch}"
+            case _:
+                repo, module_name = url.rsplit("/", maxsplit=1)
+                repo = repo.strip("/")
 
         return url, repo, module_name
 
